@@ -36,6 +36,9 @@ class CacheTest(unittest.TestCase):
         ads.config.AD_PHOTOS_DIR = self.tmp
         ads.config.GEMINI_MODEL = "model-a"
         self.calls = 0
+        self.qwen_calls = 0
+        self.old_qwen = ads.ai_router.local_ai.generate_json
+        ads.ai_router.local_ai.generate_json = self.fake_qwen
         self.response = reply()
         self.lock = threading.Lock()
         self.delay = 0
@@ -48,6 +51,7 @@ class CacheTest(unittest.TestCase):
         ads.config.AD_PHOTOS_DIR = self.old_dir
         ads.config.GEMINI_MODEL = self.old_model
         ads.PROMPT_VERSION = self.old_version
+        ads.ai_router.local_ai.generate_json = self.old_qwen
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def fake_gemini(self, models, parts, **kw):
@@ -57,6 +61,12 @@ class CacheTest(unittest.TestCase):
         if isinstance(self.response, Exception):
             raise self.response
         return self.response
+
+    def fake_qwen(self, prompt):
+        self.qwen_calls += 1
+        return json.loads(
+            reply()["candidates"][0]["content"]["parts"][0]["text"]
+        )
 
     def photo(self, name, data):
         d = os.path.join(self.tmp, "src")
@@ -116,9 +126,11 @@ class CacheTest(unittest.TestCase):
     def test_no_photos_has_own_key(self):
         self.make()
         self.make(photos=[])
-        self.assertEqual(self.calls, 2)
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(self.qwen_calls, 1)
         self.make(photos=[])
-        self.assertEqual(self.calls, 2)
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(self.qwen_calls, 1)
 
     def test_only_photos_sent_to_model_count(self):
         extra = [self.photo(f"x{i}.jpg", f"x{i}".encode()) for i in range(3)]

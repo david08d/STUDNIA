@@ -28,6 +28,7 @@ from datetime import datetime
 import requests
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 import settings as config
+import ai_router
 
 try:  # у новіших версіях бібліотеки прев'ю посилань вимикається так
     from telegram import LinkPreviewOptions
@@ -501,7 +502,7 @@ def _key_lock(key):
 
 
 def ai_cache_key(p, photo_hashes, model, prompt):
-    """Ключ кешу. Тут усе, від чого залежить відповідь Gemini:
+    """Ключ кешу. Тут усе, від чого залежить відповідь AI:
     версія промпту, артикул, назва зі складу й розміри (вони в тексті промпту), фото (їхній вміст
     і порядок), модель. Хеш самого тексту промпту страхує, якщо забули піднять PROMPT_VERSION.
     Коробка в промпт не входить (listing_prompt її не використовує), тому в ключі її немає.
@@ -550,7 +551,7 @@ def ai_cache_get(article, key):
 
 
 def ai_cache_latest(p):
-    """Остання збережена відповідь Gemini для цього артикула, незалежно від фото й моделі.
+    """Остання збережена відповідь AI для цього артикула, незалежно від фото й моделі.
     Підходить, якщо версія промпту та сама і для взуття відомі всі розміри, що зараз є на складі."""
     want = B.norm_article(p["article"])
     entries = _cache_entries(_cache_path(p["article"]))
@@ -660,24 +661,90 @@ def ask_gemini_cached(p, parts, photo_hashes, prompt, reuse_saved=False):
 
 
 def make_listing(p, box, photo_paths, reuse_saved=False):
-    """Запит до Gemini з фото (або з кешу, якщо такий самий уже був). Повертає готові тексти полів."""
+    """Формує оголошення через Qwen або Gemini."""
+
     photos = []
     for path in photo_paths[:PHOTOS_TO_AI]:
         with open(path, "rb") as f:
             photos.append(f.read())
+
     prompt = listing_prompt(p, box, len(photos))
     parts = [{"text": prompt}]
+
     for raw in photos:
-        parts.append({"inline_data": {"mime_type": "image/jpeg",
-                                      "data": base64.b64encode(raw).decode()}})
-    ai = ask_gemini_cached(p, parts, [hashlib.sha256(raw).hexdigest() for raw in photos], prompt, reuse_saved)
+        parts.append({
+            "inline_data": {
+                "mime_type": "image/jpeg",
+                "data": base64.b64encode(raw).decode()
+            }
+        })
+
+    photo_hashes = [
+        hashlib.sha256(raw).hexdigest()
+        for raw in photos
+    ]
+
+    def gemini_fallback():
+        return ask_gemini_cached(
+            p, parts, photo_hashes, prompt, reuse_saved
+        )
+
+    if photos:
+        ai, provider = ai_router.generate_listing_json(
+            prompt,
+            True,
+            gemini_fallback,
+            normalize_ai,
+            ai_valid,
+        )
+    else:
+        qwen_model = config.env_str("OLLAMA_MODEL", "qwen2.5:3b")
+        qwen_key = ai_cache_key(
+            p, [], f"qwen:{qwen_model}", prompt
+        )
+
+        with _key_lock(qwen_key):
+            ai = ai_cache_get(p["article"], qwen_key)
+
+            if ai is not None:
+                provider = "qwen"
+                logging.getLogger("ads").info(
+                    "AI-кеш: використано збережену відповідь Qwen (%s)",
+                    p["article"],
+                )
+            else:
+                ai, provider = ai_router.generate_listing_json(
+                    prompt,
+                    False,
+                    gemini_fallback,
+                    normalize_ai,
+                    ai_valid,
+                )
+
+                if provider == "qwen" and ai_valid(ai):
+                    ai_cache_put(
+                        p["article"],
+                        qwen_key,
+                        ai,
+                        f"qwen:{qwen_model}",
+                    )
+
     remember_box(p["article"], box)
     shoes = is_shoes(p, ai)
     notes = []
+
     if ai["uncertain"]:
-        notes.append("Gemini не певен у полях: " + ", ".join(ai["uncertain"]))
+        notes.append(
+            f"{provider.capitalize()} не впевнений у полях: "
+            + ", ".join(ai["uncertain"])
+        )
+
     if shoes and ai["sizes"]:
-        notes.append("US і довжину устілки Gemini бере з пам'яті. Звір їх із розмірною таблицею бренду")
+        notes.append(
+            f"US і довжину устілки {provider.capitalize()} бере з пам’яті. "
+            f"Звір їх із розмірною таблицею бренду."
+        )
+
     return {
         "title": build_title(p, ai),
         "description": build_description(p, ai, box, shoes),
@@ -1015,14 +1082,14 @@ async def _choose(context, chat_id, group):
     await B.clear(context, "tmp")
     photos = saved_photos(p["article"])
     if not ad.get("busy") and (photos or ai_cache_latest(p)):
-        # Товар уже оброблявся: беремо фото з папки й збережену відповідь Gemini, питань про коробку й фото немає.
+        # Товар уже оброблявся: беремо фото з папки й збережену відповідь AI, питань про коробку й фото немає.
         ad["photos"] = photos
         ad["box"] = ai_cache_last_box(p["article"])
         ad["auto"] = True
         ad["busy"] = True
         await B.say(context, chat_id,
                     f"♻️ {esc(p['model'] or '—')} {esc(p['article'])}: беру збережені фото ({len(photos)}) "
-                    "і відповідь Gemini, якщо вона є.",
+                    "і збережену відповідь AI, якщо вона є.",
                     parse_mode="HTML", kind="flash", seconds=6)
         B.spawn(_generate_job(context, chat_id, ad))
         return
