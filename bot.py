@@ -17,6 +17,7 @@ from telegram.ext import (
 )
 import settings as config
 import ads
+import trend
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 # httpx пише в журнал кожен запит до Telegram разом із токеном бота в адресі: вимикаємо це
@@ -820,10 +821,11 @@ BTN_TTN = "🚚 Додати ТТН"
 BTN_LIST = "📋 Останні замовлення"
 BTN_IMPORT = "📥 Імпорт прайсу"
 BTN_ADS = "🛍 Оголошення"
-MENU_BUTTONS = {BTN_SEARCH, BTN_ORDER, BTN_TTN, BTN_LIST, BTN_IMPORT, BTN_ADS}
+BTN_TREND = "📈 Вигідні моделі"
+MENU_BUTTONS = {BTN_SEARCH, BTN_ORDER, BTN_TTN, BTN_LIST, BTN_IMPORT, BTN_ADS, BTN_TREND}
 
 MENU = ReplyKeyboardMarkup(
-    [[BTN_SEARCH, BTN_ORDER], [BTN_TTN, BTN_LIST], [BTN_IMPORT, BTN_ADS]],
+    [[BTN_SEARCH, BTN_ORDER], [BTN_TTN, BTN_LIST], [BTN_IMPORT, BTN_ADS], [BTN_TREND]],
     resize_keyboard=True, is_persistent=True,
     input_field_placeholder="Артикул і розмір, наприклад CN8490-100 43",
 )
@@ -1131,6 +1133,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await show_supplier_picker(update, context)
             elif text == BTN_ADS:
                 await ads.start(update, context)
+            elif text == BTN_TREND:
+                await trend.start(update, context)
             return
 
         if (context.user_data.get("mode") or "").startswith("ad_"):   # розмова «Оголошення»
@@ -1367,6 +1371,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await ads.on_button(update, context, parts)
         return
 
+    if action == "tr":
+        await trend.on_button(update, context, parts)
+        return
+
     # відповіді-сповіщення (спливаюче вікно)
     if action == "iew":
         text = "Аркуш не підійшов"
@@ -1543,6 +1551,7 @@ async def on_error(update, context):
 
 def main():
     ads.init(sys.modules[__name__])
+    trend.init(sys.modules[__name__])
     app = Application.builder().token(config.BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler(["start", "menu"], cmd_start))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
