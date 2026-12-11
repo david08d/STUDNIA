@@ -16,7 +16,7 @@ import ads
 
 B = None                      # модуль bot.py, його підставляє init()
 PROMPT_VERSION = 1            # піднімай, коли міняєш prompt: старі оцінки перестануть підходити
-BATCH = 2                     # стільки моделей в одному запиті
+BATCH = 8                     # стільки моделей в одному запиті
 MAX_NEW_PER_RUN = 24          # стільки нових моделей оцінюємо за одне натискання (3 запити)
 MAX_OUTPUT_TOKENS = 8192      # окремий ліміт відповіді для цієї функції: «роздуми» Gemini теж рахуються
 TOP = 10
@@ -174,22 +174,11 @@ def validate(raw):
 def ask_batch(batch, today):
     """Один запит до Gemini на кілька моделей. Повертає {id: оцінка} лише для валідних відповідей."""
     prompt = build_prompt(batch, today)
-    data = ads.gemini_try(
-        ads.model_chain("GEMINI_MODEL", "gemini-3.8-flash"),
-        [{"text": prompt}],
-        json_mode=True
-    )
+    data = ads.gemini_try(ads.model_chain("GEMINI_MODEL", "gemini-3.8-flash"), [{"text": prompt}], json_mode=True,
+                          max_tokens=int(ads.cfg("TREND_MAX_OUTPUT_TOKENS", MAX_OUTPUT_TOKENS)))
     cands = data.get("candidates") or []
     if cands and cands[0].get("finishReason") not in (None, "STOP"):
-        reason = cands[0].get("finishReason")
-        usage = data.get("usageMetadata") or {}
-        raise ads.AdError(
-            f"Gemini завершив відповідь: {reason}. "
-            f"Токени: prompt={usage.get('promptTokenCount')}, "
-            f"output={usage.get('candidatesTokenCount')}, "
-            f"thoughts={usage.get('thoughtsTokenCount')}, "
-            f"total={usage.get('totalTokenCount')}."
-        )
+        raise ads.AdError("Gemini обрізав відповідь. Спробуй ще раз; якщо повторюється, напиши мені.")
     parsed = ads.parse_json(ads.reply_text(data))
     if isinstance(parsed, dict):
         parsed = parsed.get("models") or parsed.get("items") or []
