@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import batch
+import bot
 import db
 
 
@@ -40,6 +41,76 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(len(job_ids), 2)
         self.assertEqual([job["article"] for job in jobs], ["A-1", "B-2"])
         self.assertTrue(all(job["kind"] == "listing" for job in jobs))
+
+    def test_batch_menu_button_routes_to_start(self):
+        flat = [getattr(button, "text", button) for row in bot.MENU.keyboard for button in row]
+        self.assertIn(bot.BTN_BATCH, flat)
+        self.assertIn(bot.BTN_BATCH, bot.MENU_BUTTONS)
+        called = []
+
+        async def fake_start(update, context):
+            called.append(True)
+
+        async def noop(*args, **kwargs):
+            return None
+
+        old = (batch.start, bot.safe_delete, bot.abandon)
+        batch.start, bot.safe_delete, bot.abandon = fake_start, noop, noop
+        try:
+            update = SimpleNamespace(
+                message=SimpleNamespace(text=bot.BTN_BATCH, message_id=1),
+                effective_chat=SimpleNamespace(id=1),
+                effective_user=SimpleNamespace(id=bot.config.OWNER_ID),
+            )
+            asyncio.run(bot.on_text(update, SimpleNamespace(user_data={}, bot=None)))
+            update.effective_user = SimpleNamespace(id=bot.config.OWNER_ID + 1)
+            asyncio.run(bot.on_text(update, SimpleNamespace(user_data={}, bot=None)))
+        finally:
+            batch.start, bot.safe_delete, bot.abandon = old
+        self.assertEqual(called, [True])
+
+    def test_batch_text_mode_routes_article_list(self):
+        seen = []
+
+        async def fake_on_text(update, context, text):
+            seen.append(text)
+
+        old = batch.on_text
+        batch.on_text = fake_on_text
+        try:
+            update = SimpleNamespace(
+                message=SimpleNamespace(text="A-1\nB-2", message_id=1),
+                effective_chat=SimpleNamespace(id=1),
+                effective_user=SimpleNamespace(id=bot.config.OWNER_ID),
+            )
+            context = SimpleNamespace(user_data={"mode": "batch_articles"}, bot=None)
+            asyncio.run(bot.on_text(update, context))
+        finally:
+            batch.on_text = old
+        self.assertEqual(seen, ["A-1\nB-2"])
+
+    def test_bot_routes_bt_callbacks(self):
+        seen = []
+
+        async def fake_on_button(update, context, parts):
+            seen.append(parts)
+
+        old = batch.on_button
+        batch.on_button = fake_on_button
+        try:
+            query = SimpleNamespace(
+                data="bt:q:20",
+                message=SimpleNamespace(chat_id=1, message_id=5),
+            )
+            update = SimpleNamespace(
+                callback_query=query,
+                effective_user=SimpleNamespace(id=bot.config.OWNER_ID),
+            )
+            context = SimpleNamespace(user_data={}, bot_data={}, bot=None)
+            asyncio.run(bot.on_button(update, context))
+        finally:
+            batch.on_button = old
+        self.assertEqual(seen, [["bt", "q", "20"]])
 
     def test_supplier_enqueue_deduplicates_and_skips_out_of_stock(self):
         stock = [

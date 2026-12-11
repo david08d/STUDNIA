@@ -103,6 +103,21 @@ def jobs_by_status(status, db_path=DB_PATH):
         return [dict(row) for row in rows]
 
 
+def listings_by_articles(articles, platform="shafa", db_path=DB_PATH):
+    articles = list(dict.fromkeys(articles))
+    if not articles:
+        return []
+    placeholders = ",".join("?" for _ in articles)
+    with _connect(db_path) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            "SELECT article, platform, status, title, price, updated_at "
+            "FROM listings WHERE platform = ? AND article IN ({}) ORDER BY rowid".format(placeholders),
+            [platform] + articles,
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
 def backup_db(db_path=DB_PATH, backup_dir=None):
     db_path = Path(db_path)
     if not db_path.is_file():

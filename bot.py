@@ -17,6 +17,7 @@ from telegram.ext import (
 )
 import settings as config
 import ads
+import batch
 import trend
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -822,10 +823,11 @@ BTN_LIST = "📋 Останні замовлення"
 BTN_IMPORT = "📥 Імпорт прайсу"
 BTN_ADS = "🛍 Оголошення"
 BTN_TREND = "📈 Вигідні моделі"
-MENU_BUTTONS = {BTN_SEARCH, BTN_ORDER, BTN_TTN, BTN_LIST, BTN_IMPORT, BTN_ADS, BTN_TREND}
+BTN_BATCH = "📦 Пакет оголошень"
+MENU_BUTTONS = {BTN_SEARCH, BTN_ORDER, BTN_TTN, BTN_LIST, BTN_IMPORT, BTN_ADS, BTN_TREND, BTN_BATCH}
 
 MENU = ReplyKeyboardMarkup(
-    [[BTN_SEARCH, BTN_ORDER], [BTN_TTN, BTN_LIST], [BTN_IMPORT, BTN_ADS], [BTN_TREND]],
+    [[BTN_SEARCH, BTN_ORDER], [BTN_TTN, BTN_LIST], [BTN_IMPORT, BTN_ADS], [BTN_TREND, BTN_BATCH]],
     resize_keyboard=True, is_persistent=True,
     input_field_placeholder="Артикул і розмір, наприклад CN8490-100 43",
 )
@@ -932,6 +934,7 @@ WELCOME = (
     "📥 Імпорт прайсу: файл .xlsx або .csv від постачальника\n"
     "🛍 Оголошення: поля для Shafa, ціна й фото\n"
     "📈 Вигідні моделі: що зі складу зараз найходовіше\n\n"
+    "📦 Пакет оголошень: згенерувати оголошення для списку артикулів\n\n"
     "Можна й просто написати артикул або модель з розміром без кнопок, "
     "я одразу покажу наявність.\n\n"
     "Чат чистий: службові повідомлення зникають після завершення дії."
@@ -1136,6 +1139,12 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await ads.start(update, context)
             elif text == BTN_TREND:
                 await trend.start(update, context)
+            elif text == BTN_BATCH:
+                await batch.start(update, context)
+            return
+
+        if context.user_data.get("mode") == "batch_articles":
+            await batch.on_text(update, context, text)
             return
 
         if (context.user_data.get("mode") or "").startswith("ad_"):   # розмова «Оголошення»
@@ -1376,6 +1385,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await trend.on_button(update, context, parts)
         return
 
+    if action == "bt":
+        await batch.on_button(update, context, parts)
+        return
+
     # відповіді-сповіщення (спливаюче вікно)
     if action == "iew":
         text = "Аркуш не підійшов"
@@ -1552,6 +1565,7 @@ async def on_error(update, context):
 
 def main():
     ads.init(sys.modules[__name__])
+    batch.init(sys.modules[__name__])
     trend.init(sys.modules[__name__])
     app = Application.builder().token(config.BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler(["start", "menu"], cmd_start))
