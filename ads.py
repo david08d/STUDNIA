@@ -937,6 +937,7 @@ def write_sell_price(article, price):
         "rows": [{"values": [{"userEnteredValue": {"numberValue": price}}]}],
         "fields": "userEnteredValue"}} for r in rows]
     ws.spreadsheet.batch_update({"requests": requests_})
+    B.load_stock.invalidate()
     return len(rows)
 
 

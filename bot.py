@@ -19,6 +19,8 @@ import settings as config
 import ads
 import batch
 import trend
+import stock_cache
+import picks
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 # httpx пише в журнал кожен запит до Telegram разом із токеном бота в адресі: вимикаємо це
@@ -115,6 +117,9 @@ def load_stock():
             "supplier": row[cols["supplier"]].strip() if "supplier" in cols else "",
         })
     return items, cols
+
+
+load_stock = stock_cache.cached(load_stock)
 
 
 def fmt_price(x):
@@ -371,6 +376,7 @@ def save_order(o):
             new_qty = stock_item["qty"] - 1
             book.worksheet(config.STOCK_SHEET).update_cell(
                 stock_item["row"], cols["qty"] + 1, new_qty)
+            load_stock.invalidate()
             note = f"Склад: {o['article']} розмір {o['size_eu']} — залишилось {new_qty} шт"
         else:
             note = ("⚠️ На складі не знайшов цей артикул з таким розміром. "
@@ -764,6 +770,7 @@ def apply_import(supplier, items, mode="replace"):
     book.values_update(f"'{config.STOCK_SHEET}'!A{start}",
                        params={"valueInputOption": "RAW"},
                        body={"values": [_pad(r, width) for r in new_rows]})
+    load_stock.invalidate()
     kept = sum(1 for r in new_rows if "sell" in cols and r[cols["sell"]])
     return len(old), len(new_rows), kept
 
@@ -824,10 +831,11 @@ BTN_IMPORT = "📥 Імпорт прайсу"
 BTN_ADS = "🛍 Оголошення"
 BTN_TREND = "📈 Вигідні моделі"
 BTN_BATCH = "📦 Пакет оголошень"
-MENU_BUTTONS = {BTN_SEARCH, BTN_ORDER, BTN_TTN, BTN_LIST, BTN_IMPORT, BTN_ADS, BTN_TREND, BTN_BATCH}
+BTN_PICKS = "🎯 Підбір"
+MENU_BUTTONS = {BTN_SEARCH, BTN_ORDER, BTN_TTN, BTN_LIST, BTN_IMPORT, BTN_ADS, BTN_TREND, BTN_BATCH, BTN_PICKS}
 
 MENU = ReplyKeyboardMarkup(
-    [[BTN_SEARCH, BTN_ORDER], [BTN_TTN, BTN_LIST], [BTN_IMPORT, BTN_ADS], [BTN_TREND, BTN_BATCH]],
+    [[BTN_SEARCH, BTN_ORDER], [BTN_TTN, BTN_LIST], [BTN_IMPORT, BTN_ADS], [BTN_TREND, BTN_BATCH], [BTN_PICKS]],
     resize_keyboard=True, is_persistent=True,
     input_field_placeholder="Артикул і розмір, наприклад CN8490-100 43",
 )
@@ -1141,10 +1149,16 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await trend.start(update, context)
             elif text == BTN_BATCH:
                 await batch.start(update, context)
+            elif text == BTN_PICKS:
+                await picks.start(update, context)
             return
 
         if context.user_data.get("mode") == "batch_articles":
             await batch.on_text(update, context, text)
+            return
+
+        if context.user_data.get("mode") == "picks_query":
+            await picks.on_text(update, context, text)
             return
 
         if (context.user_data.get("mode") or "").startswith("ad_"):   # розмова «Оголошення»
@@ -1385,6 +1399,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await trend.on_button(update, context, parts)
         return
 
+    if action == "pk":
+        await picks.on_button(update, context, parts)
+        return
+
     if action == "bt":
         await batch.on_button(update, context, parts)
         return
@@ -1566,6 +1584,7 @@ async def on_error(update, context):
 def main():
     ads.init(sys.modules[__name__])
     batch.init(sys.modules[__name__])
+    picks.init(sys.modules[__name__], batch)
     trend.init(sys.modules[__name__])
     app = Application.builder().token(config.BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler(["start", "menu"], cmd_start))

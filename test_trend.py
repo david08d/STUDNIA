@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import bot
 import ads
+import reports
 import trend
 
 
@@ -391,6 +392,43 @@ class TrendTest(unittest.TestCase):
         finally:
             trend.on_button = old
         self.assertEqual(seen, [["tr", "s", "2"]])
+
+
+def test_trend_job_saves_report_and_offers_saved_reports(monkeypatch):
+    saved = []
+    sent = []
+    result = {
+        "rows": [{"group": {"article": "A-1", "model": "Nike"}, "score": 85}],
+        "total": 1, "assessed": 1, "error": "",
+    }
+
+    async def clear(context, kind):
+        return None
+
+    async def say(context, chat_id, text, **kwargs):
+        sent.append(kwargs)
+
+    monkeypatch.setattr(
+        trend, "B",
+        SimpleNamespace(load_stock=lambda: ([{"article": "A-1"}], {}),
+                       clear=clear, say=say, CANCEL_BTN=bot.CANCEL_BTN),
+    )
+    monkeypatch.setattr(trend, "rank", lambda items, today, supplier: result)
+    monkeypatch.setattr(trend, "format_report", lambda res: "report")
+    monkeypatch.setattr(reports, "save_report", lambda *args: saved.append(args))
+
+    context = SimpleNamespace(user_data={"trend_busy": True})
+    asyncio.run(trend._job(context, 1, 0, "Supplier"))
+
+    assert saved == [(
+        "trend", "Вигідні моделі: Supplier", "Supplier",
+        [{"article": "A-1", "model": "Nike", "score": 85}],
+    )]
+    buttons = [
+        button for row in sent[0]["reply_markup"].inline_keyboard for button in row
+    ]
+    assert any(button.callback_data == "pk:list:0" for button in buttons)
+    assert context.user_data["trend_busy"] is False
 
 
 if __name__ == "__main__":

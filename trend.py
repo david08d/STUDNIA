@@ -283,7 +283,6 @@ def format_report(res):
                   f"   <i>{brand}{esc(e['reason'])}</i>{buy}{warn}", ""]
     if not res["rows"]:
         lines.append("Не вдалося оцінити жодної моделі.")
-    left = res["total"] - res["assessed"]
     lines.append(f"Оцінено {res['assessed']} із {res['total']} моделей (лише ті, де понад 2 розміри). "
                  "Рейтинг тільки серед оцінених.")
     if res["error"]:
@@ -306,6 +305,7 @@ def _kb_report(idx, left):
     if left:
         rows.append([InlineKeyboardButton(f"➕ Оцінити ще {min(left, MAX_NEW_PER_RUN)}", callback_data=f"tr:s:{idx}")])
     rows.append([InlineKeyboardButton("📋 Інший постачальник", callback_data="tr:p:0")])
+    rows.append([InlineKeyboardButton("📚 Збережені звіти", callback_data="pk:list:0")])
     rows.append([B.CANCEL_BTN])
     return InlineKeyboardMarkup(rows)
 
@@ -327,6 +327,12 @@ async def _job(context, chat_id, idx, name):
     try:
         items, _cols = await asyncio.to_thread(B.load_stock)
         res = await asyncio.to_thread(rank, items, None, name)
+        import reports
+        await asyncio.to_thread(
+            reports.save_report, "trend", f"Вигідні моделі: {name}", name,
+            [{"article": r["group"]["article"], "model": r["group"]["model"], "score": r["score"]}
+             for r in res["rows"]],
+        )
         left = res["total"] - res["assessed"]
         await B.clear(context, "sticky")
         await B.say(context, chat_id, format_report(res), kind="sticky", parse_mode="HTML",

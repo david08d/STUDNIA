@@ -828,6 +828,9 @@ def _fill_shafa_page(record, page, runtime, bot_module, shafa, status_callback):
     return report, required_missing
 
 
+from browser_session import TabPool
+
+
 def _schedule_thread_coro(loop, coroutine):
     try:
         return asyncio.run_coroutine_threadsafe(coroutine, loop)
@@ -864,15 +867,14 @@ def _shafa_batch_worker(session):
 
         runtime, bot_module = _runtime()
         with sync_playwright() as playwright:
-            browser_context = shafa._launch(playwright, False)
-            blank_pages = [page for page in browser_context.pages if page.url == "about:blank"]
+            tabs = TabPool(lambda: shafa._launch(playwright, False), notify=say)
             idle_since = time.time()
             opened_tab = False
             while True:
                 try:
                     records = work_queue.get(timeout=1)
                 except queue.Empty:
-                    if not browser_context.pages or time.time() - idle_since >= shafa.HOLD_SECONDS:
+                    if tabs.is_closed() or time.time() - idle_since >= shafa.HOLD_SECONDS:
                         break
                     continue
                 if records is None:
@@ -886,7 +888,7 @@ def _shafa_batch_worker(session):
                     try:
                         if opened_tab:
                             time.sleep(random.uniform(5, 10))
-                        page = blank_pages.pop(0) if blank_pages else browser_context.new_page()
+                        page = tabs.new_page()
                         opened_tab = True
                         status = lambda text, article=article: say(
                             "{}: {}".format(article, text)
