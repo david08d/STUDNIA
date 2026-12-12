@@ -389,6 +389,34 @@ def _parts(value, sep=r"[/,;]"):
     return out
 
 
+def _shafa_sizes(values):
+    """Shafa має кнопки лише з кроком 0.5: «43 1/3» стає 43.5, «36 2/3» стає 36.5."""
+    out = []
+    for v in values:
+        s = str(v).strip().replace(",", ".")
+        m = re.fullmatch(r"(\d+)\s+(\d)/(\d)", s)
+        if m and int(m.group(3)):
+            x = int(m.group(1)) + int(m.group(2)) / int(m.group(3))
+            s = "%g" % (round(x * 2) / 2)
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+_ALL_SEASON = ["Весна", "Демісезон", "Літо", "Осінь"]
+
+
+def _shafa_seasons(values):
+    """«Всесезон» на Shafa немає: це чотири кнопки без «Зима»."""
+    out = []
+    for x in values:
+        key = str(x).strip().lower()
+        for item in (_ALL_SEASON if "всесезон" in key else [str(x).strip().capitalize()]):
+            if item and item not in out:
+                out.append(item)
+    return out
+
+
 def _click_buttons(page, values, limit=None):
     """Натискає кнопки з потрібними підписами (розмір, колір, сезон на Shafa це кнопки)."""
     done, missed = [], []
@@ -447,11 +475,11 @@ def fill_form(page, data, report):
     if data.get("condition"):
         add("Стан", _click_buttons(page, [data["condition"]]))
     if data.get("sizes"):
-        add("Розмір", _click_buttons(page, [str(x) for x in data["sizes"]]))
+        add("Розмір", _click_buttons(page, _shafa_sizes(data["sizes"])))
     if data.get("color"):
         add("Колір", _click_buttons(page, _parts(data["color"], r"[/,;]| і "), limit=2))
     if data.get("season"):
-        add("Сезон", _click_buttons(page, [x.capitalize() for x in _parts(data["season"])]))
+        add("Сезон", _click_buttons(page, _shafa_seasons(_parts(data["season"]))))
     if data.get("membrane"):
         m = str(data["membrane"]).lower()
         pick = "Gore-Tex" if "gore" in m else ("Немає" if m.startswith(("нем", "ні", "нема")) else "Є")
