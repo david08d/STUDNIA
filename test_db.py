@@ -2,6 +2,7 @@ import sqlite3
 from contextlib import closing
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import db
@@ -17,14 +18,20 @@ class DatabaseTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_upsert_listing_updates_existing_platform_listing(self):
-        db.upsert_listing("A-1", "market", "draft", "First title", 100, self.db_path)
-        db.upsert_listing("A-1", "market", "active", "Updated title", 125, self.db_path)
+        db.upsert_listing(
+            "A-1", "market", "draft", "First title", 100, self.db_path,
+            photo_source="own",
+        )
+        db.upsert_listing(
+            "A-1", "market", "active", "Updated title", 125, self.db_path,
+            photo_source="web",
+        )
 
         with closing(sqlite3.connect(str(self.db_path))) as connection:
             rows = connection.execute(
-                "SELECT article, platform, status, title, price FROM listings"
+                "SELECT article, platform, status, title, price, photo_source FROM listings"
             ).fetchall()
-        self.assertEqual(rows, [("A-1", "market", "active", "Updated title", 125.0)])
+        self.assertEqual(rows, [("A-1", "market", "active", "Updated title", 125.0, "web")])
 
     def test_jobs_can_be_added_updated_and_filtered(self):
         job_id = db.add_job("publish", "A-1", db_path=self.db_path)
@@ -66,6 +73,23 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(listing["article"], "A-1")
         self.assertEqual(listing["price_status"], "pending")
         self.assertEqual(listing["photos_count"], 0)
+        self.assertIsNone(listing["photo_source"])
+        self.assertIsNone(listing["missing"])
+
+    def test_market_price_cache_expires_after_seven_days(self):
+        db.upsert_market_price(
+            "A-1", 3000, 2500, 3500, 5, "opensearch",
+            db_path=self.db_path,
+            updated_at=datetime.now(timezone.utc) - timedelta(days=6),
+        )
+        self.assertIsNotNone(db.get_market_price("A-1", db_path=self.db_path))
+
+        db.upsert_market_price(
+            "A-1", 3000, 2500, 3500, 5, "opensearch",
+            db_path=self.db_path,
+            updated_at=datetime.now(timezone.utc) - timedelta(days=8),
+        )
+        self.assertIsNone(db.get_market_price("A-1", db_path=self.db_path))
 
     def test_backup_copies_database_into_backup_directory(self):
         db.upsert_listing("A-1", "market", "active", "Title", 100, self.db_path)

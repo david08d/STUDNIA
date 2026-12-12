@@ -1,6 +1,6 @@
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -42,6 +42,8 @@ def init_db(db_path=DB_PATH):
                 analogs_count INTEGER NOT NULL DEFAULT 0,
                 price_status TEXT NOT NULL DEFAULT 'pending',
                 photos_count INTEGER NOT NULL DEFAULT 0,
+                photo_source TEXT,
+                missing TEXT,
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (article, platform)
             );
@@ -52,6 +54,15 @@ def init_db(db_path=DB_PATH):
                 status TEXT NOT NULL,
                 error TEXT,
                 created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS market_prices (
+                article TEXT PRIMARY KEY,
+                median REAL,
+                min_price REAL,
+                max_price REAL,
+                "count" INTEGER NOT NULL DEFAULT 0,
+                source TEXT,
                 updated_at TEXT NOT NULL
             );
             """
@@ -65,6 +76,8 @@ def init_db(db_path=DB_PATH):
             ("analogs_count", "INTEGER NOT NULL DEFAULT 0"),
             ("price_status", "TEXT NOT NULL DEFAULT 'pending'"),
             ("photos_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("photo_source", "TEXT"),
+            ("missing", "TEXT"),
         ):
             if name not in columns:
                 connection.execute(
@@ -74,16 +87,17 @@ def init_db(db_path=DB_PATH):
 
 def upsert_listing(article, platform, status, title, price, db_path=DB_PATH,
                    price_min=None, price_max=None, analogs_count=0,
-                   price_status="pending", photos_count=0):
+                   price_status="pending", photos_count=0, photo_source=None,
+                   missing=None):
     updated_at = _now()
     with _connect(db_path) as connection:
         connection.execute(
             """
             INSERT INTO listings (
                 article, platform, status, title, price, price_min, price_max,
-                analogs_count, price_status, photos_count, updated_at
+                analogs_count, price_status, photos_count, photo_source, missing, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(article, platform) DO UPDATE SET
                 status = excluded.status,
                 title = excluded.title,
@@ -93,11 +107,13 @@ def upsert_listing(article, platform, status, title, price, db_path=DB_PATH,
                 analogs_count = excluded.analogs_count,
                 price_status = excluded.price_status,
                 photos_count = excluded.photos_count,
+                photo_source = excluded.photo_source,
+                missing = excluded.missing,
                 updated_at = excluded.updated_at
             """,
             (
                 article, platform, status, title, price, price_min, price_max,
-                analogs_count, price_status, photos_count, updated_at,
+                analogs_count, price_status, photos_count, photo_source, missing, updated_at,
             ),
         )
 
@@ -180,6 +196,53 @@ def set_listing_price_status(article, platform, status, db_path=DB_PATH):
             (status, article, platform),
         )
         return cursor.rowcount > 0
+
+
+def get_market_price(article, max_age_days=7, db_path=DB_PATH):
+    with _connect(db_path) as connection:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute(
+            'SELECT * FROM market_prices WHERE article = ?',
+            (article,),
+        ).fetchone()
+    if row is None:
+        return None
+
+    record = dict(row)
+    try:
+        updated_at = datetime.fromisoformat(record["updated_at"])
+    except (TypeError, ValueError):
+        return None
+    if updated_at.tzinfo is None:
+        updated_at = updated_at.replace(tzinfo=timezone.utc)
+    if datetime.now(timezone.utc) - updated_at > timedelta(days=max_age_days):
+        return None
+    return record
+
+
+def upsert_market_price(article, median, min_price, max_price, count, source,
+                        db_path=DB_PATH, updated_at=None):
+    if updated_at is None:
+        updated_at = _now()
+    elif isinstance(updated_at, datetime):
+        updated_at = updated_at.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+    with _connect(db_path) as connection:
+        connection.execute(
+            """
+            INSERT INTO market_prices
+                (article, median, min_price, max_price, "count", source, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(article) DO UPDATE SET
+                median = excluded.median,
+                min_price = excluded.min_price,
+                max_price = excluded.max_price,
+                "count" = excluded."count",
+                source = excluded.source,
+                updated_at = excluded.updated_at
+            """,
+            (article, median, min_price, max_price, count, source, updated_at),
+        )
 
 
 def backup_db(db_path=DB_PATH, backup_dir=None):

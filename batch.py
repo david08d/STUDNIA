@@ -1,6 +1,10 @@
 import asyncio
+import html
 import inspect
+import json
 import logging
+import queue
+import random
 import re
 import threading
 import time
@@ -14,6 +18,8 @@ GEMINI_REQUEST_INTERVAL = 2.0
 MAX_429_RETRIES = 3
 RETRY_DELAY_SECONDS = 2.0
 B = None
+_SHAFA_BATCH_SESSION_GUARD = threading.Lock()
+_SHAFA_BATCH_SESSION = None
 
 
 def init(bot_module):
@@ -90,7 +96,8 @@ def _runtime():
     return ads, bot
 
 
-async def _make_listing(article, runtime, bot_module, generator, request_lock, last_request):
+async def _make_listing(article, runtime, bot_module, generator, request_lock, last_request,
+                        photo_loader=None):
     candidates, _ = await asyncio.to_thread(runtime.find_candidates, article)
     article_key = bot_module.norm_article(article)
     group = next(
@@ -103,6 +110,10 @@ async def _make_listing(article, runtime, bot_module, generator, request_lock, l
 
     product = runtime.build_product(group)
     photos = runtime.saved_photos(product["article"])
+    photo_source = None
+    market_data = market_error = None
+    if photo_loader:
+        photos, photo_source, market_data, market_error = await photo_loader(product, photos)
     box = None
 
     def paced_call():
@@ -119,7 +130,7 @@ async def _make_listing(article, runtime, bot_module, generator, request_lock, l
     while True:
         try:
             listing = await asyncio.to_thread(paced_call)
-            return product, listing, photos
+            return product, listing, photos, photo_source, market_data, market_error
         except Exception as error:
             if getattr(error, "code", None) != 429 or retries >= MAX_429_RETRIES:
                 raise
@@ -133,6 +144,12 @@ def _market_module():
     return market
 
 
+def _download_web_photos(runtime, article, links):
+    return _market_module().download_product_photos(
+        links, runtime.folder_for(article), max_photos=8,
+    )
+
+
 async def process_jobs(db_path=db.DB_PATH, max_concurrent=MAX_CONCURRENT_JOBS,
                        listing_generator=None, job_ids=None, progress_callback=None):
     db.init_db(db_path)
@@ -142,7 +159,7 @@ async def process_jobs(db_path=db.DB_PATH, max_concurrent=MAX_CONCURRENT_JOBS,
         if job["kind"] == "listing" and (wanted_ids is None or job["id"] in wanted_ids)
     ]
     if not jobs:
-        return {"ready": 0, "error": 0}
+        return {"ready": 0, "incomplete": 0, "error": 0}
 
     runtime, bot_module = _runtime()
     generator = listing_generator or runtime.make_listing
@@ -151,16 +168,23 @@ async def process_jobs(db_path=db.DB_PATH, max_concurrent=MAX_CONCURRENT_JOBS,
     last_request = [None]
     market_cache = {}
     market_locks = {}
+    market_search_completed = set()
+    market_links_requested = set()
+    photo_locks = {}
+    photo_sources = {}
     progress_lock = asyncio.Lock()
     queue = asyncio.Queue()
-    results = {"ready": 0, "error": 0}
+    results = {"ready": 0, "incomplete": 0, "error": 0}
 
     async def notify_progress():
         if progress_callback is None:
             return
         async with progress_lock:
             progress = dict(results)
-            progress.update(completed=results["ready"] + results["error"], total=len(jobs))
+            progress.update(
+                completed=results["ready"] + results["incomplete"] + results["error"],
+                total=len(jobs),
+            )
             try:
                 callback_result = progress_callback(progress)
                 if inspect.isawaitable(callback_result):
@@ -168,22 +192,111 @@ async def process_jobs(db_path=db.DB_PATH, max_concurrent=MAX_CONCURRENT_JOBS,
             except Exception:
                 logging.exception("Batch progress update failed")
 
-    async def get_market(product):
+    async def get_market(product, include_links=False):
         key = bot_module.norm_article(product["article"])
         lock = market_locks.setdefault(key, asyncio.Lock())
         async with lock:
             if key not in market_cache:
-                try:
+                cached = db.get_market_price(
+                    product["article"], max_age_days=7, db_path=db_path,
+                )
+                if cached is not None:
                     market_cache[key] = (
-                        await asyncio.to_thread(runtime.get_market, product, False),
+                        {
+                            "median": cached["median"],
+                            "min": cached["min_price"],
+                            "max": cached["max_price"],
+                            "count": cached["count"],
+                            "cached": True,
+                        },
                         None,
                     )
-                except Exception as error:
-                    logging.warning(
-                        "Batch price search failed for %s: %s", product["article"], error,
-                    )
-                    market_cache[key] = (None, error)
+                else:
+                    market_search_completed.add(key)
+                    try:
+                        market_data = await asyncio.to_thread(
+                            runtime.get_market, product, False,
+                        )
+                        if market_data is not None:
+                            source = "market_sheet" if market_data.get("cached") else "opensearch"
+                            db.upsert_market_price(
+                                product["article"],
+                                market_data.get("median"),
+                                market_data.get("min"),
+                                market_data.get("max"),
+                                int(market_data.get("count") or 0),
+                                source,
+                                db_path=db_path,
+                                updated_at=market_data.get("when"),
+                            )
+                        market_cache[key] = (market_data, None)
+                    except Exception as error:
+                        logging.warning(
+                            "Batch price search failed for %s: %s", product["article"], error,
+                        )
+                        market_cache[key] = (None, error)
+            if include_links and key not in market_links_requested:
+                market_links_requested.add(key)
+                market_data, market_error = market_cache[key]
+                if (market_data is not None and not market_data.get("links")
+                        and key not in market_search_completed):
+                    try:
+                        links_data = await asyncio.to_thread(
+                            runtime.get_market, product, False,
+                        )
+                        if links_data and links_data.get("links"):
+                            market_data = dict(market_data, links=links_data["links"])
+                            market_cache[key] = (market_data, market_error)
+                    except Exception as error:
+                        logging.warning(
+                            "Batch photo source lookup failed for %s: %s",
+                            product["article"], error,
+                        )
             return market_cache[key]
+
+    async def load_photos(product, photos):
+        key = bot_module.norm_article(product["article"])
+        lock = photo_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            if photos:
+                source = photo_sources.get(key)
+                if source is None:
+                    existing = db.listings_by_articles(
+                        [product["article"]], db_path=db_path,
+                    )
+                    source = (
+                        existing[0].get("photo_source")
+                        if existing and existing[0].get("photo_source") else "own"
+                    )
+                photo_sources[key] = source
+                return photos, source, None, None
+
+            existing_photos = runtime.saved_photos(product["article"])
+            if existing_photos:
+                existing = db.listings_by_articles(
+                    [product["article"]], db_path=db_path,
+                )
+                source = (
+                    existing[0].get("photo_source")
+                    if existing and existing[0].get("photo_source") else "own"
+                )
+                photo_sources[key] = source
+                return existing_photos, source, None, None
+
+            market_data, market_error = await get_market(product, include_links=True)
+            web_photos = []
+            if market_data and market_data.get("links"):
+                try:
+                    web_photos = await asyncio.to_thread(
+                        _download_web_photos, runtime, product["article"], market_data["links"],
+                    )
+                except Exception:
+                    logging.exception(
+                        "Could not save product photos for %s", product["article"],
+                    )
+            source = "web" if web_photos else None
+            photo_sources[key] = source
+            return web_photos, source, market_data, market_error
 
     for job in jobs:
         queue.put_nowait(job)
@@ -199,11 +312,12 @@ async def process_jobs(db_path=db.DB_PATH, max_concurrent=MAX_CONCURRENT_JOBS,
                     return
                 db.set_job_status(job["id"], "running", db_path=db_path)
                 try:
-                    product, listing, photos = await _make_listing(
+                    product, listing, photos, photo_source, market_data, market_error = await _make_listing(
                         job["article"], runtime, bot_module, generator,
-                        request_lock, last_request,
+                        request_lock, last_request, photo_loader=load_photos,
                     )
-                    market_data, market_error = await get_market(product)
+                    if market_data is None and market_error is None:
+                        market_data, market_error = await get_market(product)
                     price = None
                     price_min = market_data.get("min") if market_data else None
                     price_max = market_data.get("max") if market_data else None
@@ -212,19 +326,23 @@ async def process_jobs(db_path=db.DB_PATH, max_concurrent=MAX_CONCURRENT_JOBS,
                     if market_error:
                         price_status = "помилка"
                     elif market_data and analogs_count >= min_analogs and market_data.get("median"):
-                        options = runtime.price_options(product, market_data)
+                        price_product = dict(product, box="without")
+                        options = runtime.price_options(price_product, market_data)
                         if options:
                             price = options[0][1]
                             price_status = "suggested"
+                    missing = _missing_listing_fields(product, listing, price, photos)
+                    listing_status = "ready" if not missing else "incomplete"
                     db.upsert_listing(
-                        job["article"], "shafa", "ready",
+                        job["article"], "shafa", listing_status,
                         listing["title"], price, db_path=db_path,
                         price_min=price_min, price_max=price_max,
                         analogs_count=analogs_count, price_status=price_status,
-                        photos_count=len(photos),
+                        photos_count=len(photos), photo_source=photo_source,
+                        missing=json.dumps(missing, ensure_ascii=False) if missing else None,
                     )
                     db.set_job_status(job["id"], "ready", db_path=db_path)
-                    results["ready"] += 1
+                    results[listing_status] += 1
                 except Exception as error:
                     logging.exception("Batch listing failed for %s", job["article"])
                     db.set_job_status(job["id"], "error", str(error), db_path=db_path)
@@ -262,6 +380,8 @@ def _progress_text(completed, total, errors):
 
 def _ready_listing_line(item):
     line = "{} · 📷 {}".format(item["article"], item["photos_count"])
+    if item.get("photo_source") == "web" and item["photos_count"]:
+        line += " (з мережі)"
     if item["price"] is not None:
         line += " · {}₴".format(_format_price(item["price"]))
         if item["price_min"] is not None and item["price_max"] is not None:
@@ -280,19 +400,82 @@ def _format_price(value):
     return str(value)
 
 
+def _missing_listing_fields(product, listing, price, photos):
+    ai = listing.get("ai") or {}
+    brand = listing.get("brand") or ai.get("brand")
+    checks = (
+        ("назва", listing.get("title")),
+        ("опис", listing.get("description")),
+        ("бренд", brand),
+        ("розмір(и)", product.get("sizes")),
+        ("ціна", price),
+        ("фото", photos),
+    )
+    missing = []
+    for label, value in checks:
+        if label == "ціна":
+            try:
+                present = float(value) > 0
+            except (TypeError, ValueError):
+                present = False
+        elif isinstance(value, (list, tuple, set)):
+            present = any(str(item or "").strip() for item in value)
+        else:
+            present = bool(str(value or "").strip())
+        if not present:
+            missing.append(label)
+    return missing
+
+
+def _missing_from_record(item):
+    try:
+        missing = json.loads(item.get("missing") or "[]")
+    except (TypeError, ValueError):
+        return []
+    return missing if isinstance(missing, list) else []
+
+
+def _batch_result_text(listings):
+    ready = [item for item in listings if item["status"] == "ready"]
+    incomplete = [item for item in listings if item["status"] == "incomplete"]
+    lines = ["✅ готові {}".format(len(ready)), "⚠ неповні {}".format(len(incomplete))]
+    for item in incomplete:
+        missing = ", ".join(_missing_from_record(item)) or "невідомі поля"
+        lines.append("{}: {}".format(item["article"], missing))
+    return lines
+
+
+def _batch_result_chunks(listings, prefix=None, show_ready=False):
+    ready = [item for item in listings if item["status"] == "ready"]
+    lines = _batch_result_text(listings)
+    if show_ready and ready:
+        lines += ["", "Готові оголошення:"]
+        lines.extend(_ready_listing_line(item) for item in ready)
+    if prefix:
+        lines.insert(0, prefix)
+
+    chunks = [lines[0]]
+    for line in lines[1:]:
+        if len(chunks[-1]) + len(line) + 1 > 3800:
+            chunks.append("Неповні оголошення (продовження):")
+        chunks[-1] += "\n" + line
+    return chunks
+
+
 def _result_keyboard(listings):
     rows = []
     if any(item["price"] is not None and item["price_status"] == "suggested" for item in listings):
         rows.append([InlineKeyboardButton("✅ Застосувати ціни", callback_data="bt:apply")])
     if any(item["status"] == "ready" for item in listings):
-        rows.append([InlineKeyboardButton("➡️ Далі на Shafa", callback_data="bt:next")])
+        rows.append([InlineKeyboardButton(
+            "🚀 Заповнити всі готові", callback_data="bt:fill",
+        )])
     return InlineKeyboardMarkup(rows) if rows else None
 
 
 def _shafa_actions():
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("➡️ Далі на Shafa", callback_data="bt:next"),
-        InlineKeyboardButton("✅ Опубліковано", callback_data="bt:published"),
+        InlineKeyboardButton("🚀 Заповнити всі готові", callback_data="bt:fill"),
     ]])
 
 
@@ -357,21 +540,26 @@ async def _run_batch(context, chat_id, job_ids, message_id):
     all_jobs = _jobs_for_ids(context.user_data.get("batch_job_ids", []))
     ready_articles = [job["article"] for job in all_jobs if job["status"] == "ready"]
     listings = db.listings_by_articles(ready_articles)
-    ready = bool(ready_articles)
+    ready = any(item["status"] == "ready" for item in listings)
     rows = []
     if errors:
         rows.append([InlineKeyboardButton("🔁 Повторити помилки", callback_data="bt:retry")])
-    if ready:
+    if listings:
         rows.append([InlineKeyboardButton("Показати готові", callback_data="bt:ready")])
         if any(item["price"] is not None and item["price_status"] == "suggested" for item in listings):
             rows.append([InlineKeyboardButton("✅ Застосувати ціни", callback_data="bt:apply")])
-        rows.append([InlineKeyboardButton("➡️ Далі на Shafa", callback_data="bt:next")])
+        if ready:
+            rows.append([InlineKeyboardButton(
+                "🚀 Заповнити всі готові", callback_data="bt:fill",
+            )])
     keyboard = InlineKeyboardMarkup(rows) if rows else None
     try:
-        await _edit_progress(
-            context, chat_id, message_id,
-            _progress_text(completed, total, errors), reply_markup=keyboard,
+        chunks = _batch_result_chunks(
+            listings, _progress_text(completed, total, errors),
         )
+        await _edit_progress(context, chat_id, message_id, chunks[0], reply_markup=keyboard)
+        for chunk in chunks[1:]:
+            await B.say(context, chat_id, chunk, kind="sticky")
     except Exception:
         logging.exception("Could not display final batch status")
 
@@ -477,12 +665,10 @@ async def on_button(update, context, parts):
         )
         articles = [job["article"] for job in all_jobs if job["status"] == "ready"]
         listings = db.listings_by_articles(articles, db_path=db.DB_PATH)
-        lines = ["Готові оголошення:"]
-        lines.extend(_ready_listing_line(item) for item in listings)
-        await query.edit_message_text(
-            "\n".join(lines)[:4000],
-            reply_markup=_result_keyboard(listings),
-        )
+        chunks = _batch_result_chunks(listings, show_ready=True)
+        await query.edit_message_text(chunks[0], reply_markup=_result_keyboard(listings))
+        for chunk in chunks[1:]:
+            await B.say(context, chat_id, chunk, kind="sticky")
         return
 
     if operation == "apply":
@@ -522,6 +708,10 @@ async def on_button(update, context, parts):
         )
         return
 
+    if operation in ("fill", "more"):
+        await _fill_ready_on_shafa(context, query, chat_id)
+        return
+
     if operation == "next":
         await _next_on_shafa(context, query, chat_id)
         return
@@ -540,7 +730,7 @@ async def on_button(update, context, parts):
         await query.edit_message_text(
             "✅ Позначено опублікованим: {}".format(article),
             reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("➡️ Далі на Shafa", callback_data="bt:next"),
+                InlineKeyboardButton("🚀 Заповнити всі готові", callback_data="bt:fill"),
             ]]),
         )
 
@@ -549,6 +739,289 @@ def _shafa_module():
     import shafa
 
     return shafa
+
+
+def _package_ready_listings(context, db_path=db.DB_PATH):
+    jobs = _jobs_for_ids(context.user_data.get("batch_job_ids", []), db_path=db_path)
+    articles = list(dict.fromkeys(
+        job["article"] for job in jobs if job["status"] == "ready" and job["article"]
+    ))
+    return [
+        item for item in db.listings_by_articles(articles, db_path=db_path)
+        if item["status"] == "ready"
+    ]
+
+
+def _shafa_data_for_listing(record, runtime, bot_module):
+    candidates, _ = runtime.find_candidates(record["article"])
+    article_key = bot_module.norm_article(record["article"])
+    group = next(
+        (candidate for candidate in candidates
+         if bot_module.norm_article(candidate["article"]) == article_key),
+        None,
+    )
+    if group is None:
+        raise ValueError("Товар не знайдено на складі: {}".format(record["article"]))
+    product = runtime.build_product(group)
+    photos = runtime.saved_photos(product["article"])
+    listing = runtime.make_listing(product, None, photos, reuse_saved=True)
+    if record["title"]:
+        listing["title"] = record["title"]
+    data = runtime.shafa_data({
+        "product": product, "listing": listing, "photos": photos, "price": record["price"],
+    })
+    data["price"] = record["price"]
+    return data
+
+
+def _required_shafa_fields(page):
+    return page.evaluate(
+        """() => {
+          const visible = el => {
+            const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+          };
+          const label = el => {
+            const linked = el.labels && el.labels[0];
+            return (linked && linked.innerText || el.getAttribute('aria-label') ||
+              el.getAttribute('placeholder') || el.getAttribute('name') || 'невідоме поле')
+              .trim().replace(/\\s+/g, ' ');
+          };
+          const missing = [];
+          document.querySelectorAll('input, textarea, select, [role=combobox]').forEach(el => {
+            if (!visible(el) || ['hidden', 'submit', 'button'].includes(el.type)) return;
+            const required = el.required || el.getAttribute('aria-required') === 'true';
+            const invalid = el.getAttribute('aria-invalid') === 'true' || el.matches(':invalid');
+            if (!required && !invalid) return;
+            let empty = el.type === 'checkbox' ? !el.checked : (el.value || '').trim() === '';
+            if (el.type === 'radio' && el.name) {
+              const group = [...document.querySelectorAll('input[type=radio]')]
+                .filter(item => item.name === el.name);
+              empty = !group.some(item => item.checked);
+            }
+            if (empty || invalid) missing.push(label(el));
+          });
+          return [...new Set(missing)];
+        }"""
+    )
+
+
+def _fill_shafa_page(record, page, runtime, bot_module, shafa, status_callback):
+    data = _shafa_data_for_listing(record, runtime, bot_module)
+    shafa._open_add_form(page, status_callback)
+    if not shafa._wait_for_form(page, status_callback):
+        raise RuntimeError("форма Shafa не відкрилася")
+    report = []
+    shafa.fill_form(page, data, report)
+    try:
+        required_missing = _required_shafa_fields(page)
+    except Exception:
+        logging.exception("Could not inspect required Shafa fields")
+        required_missing = ["не вдалося перевірити автоматично"]
+    updated = db.set_listing_status(
+        record["article"], "shafa", "filled",
+        expected_status="ready", db_path=db.DB_PATH,
+    )
+    if not updated:
+        raise RuntimeError("статус оголошення вже змінився")
+    return report, required_missing
+
+
+def _schedule_thread_coro(loop, coroutine):
+    try:
+        return asyncio.run_coroutine_threadsafe(coroutine, loop)
+    except RuntimeError:
+        coroutine.close()
+        return None
+
+
+def _shafa_batch_worker(session):
+    shafa = session["shafa"]
+    context = session["context"]
+    chat_id = session["chat_id"]
+    loop = session["loop"]
+    work_queue = session["queue"]
+    B = _bot()
+    runtime = bot_module = None
+
+    def say(text, parse_mode=None):
+        _schedule_thread_coro(
+            loop,
+            B.say(context, chat_id, text, kind="sticky", parse_mode=parse_mode),
+        )
+
+    def update_message(text, markup=None):
+        _schedule_thread_coro(
+            loop,
+            _edit_progress(
+                context, chat_id, session["message_id"], text, reply_markup=markup,
+            ),
+        )
+
+    try:
+        from playwright.sync_api import sync_playwright
+
+        runtime, bot_module = _runtime()
+        with sync_playwright() as playwright:
+            browser_context = shafa._launch(playwright, False)
+            blank_pages = [page for page in browser_context.pages if page.url == "about:blank"]
+            idle_since = time.time()
+            opened_tab = False
+            while True:
+                try:
+                    records = work_queue.get(timeout=1)
+                except queue.Empty:
+                    if not browser_context.pages or time.time() - idle_since >= shafa.HOLD_SECONDS:
+                        break
+                    continue
+                if records is None:
+                    work_queue.task_done()
+                    break
+
+                filled_count = 0
+                failed_count = 0
+                for record in records:
+                    article = record["article"]
+                    try:
+                        if opened_tab:
+                            time.sleep(random.uniform(5, 10))
+                        page = blank_pages.pop(0) if blank_pages else browser_context.new_page()
+                        opened_tab = True
+                        status = lambda text, article=article: say(
+                            "{}: {}".format(article, text)
+                        )
+                        report, required_missing = _fill_shafa_page(
+                            record, page, runtime, bot_module, shafa, status,
+                        )
+                        filled_count += 1
+                        report_text = "<b>{}</b>\n{}".format(
+                            html.escape(article),
+                            shafa.report_text({"error": "", "report": report}),
+                        )
+                        if required_missing:
+                            report_text += "\n\n⚠️ Обов'язкові поля вручну: {}".format(
+                                html.escape(", ".join(required_missing)),
+                            )
+                        say(report_text, parse_mode="HTML")
+                    except Exception as error:
+                        logging.exception("Could not fill Shafa form for %s", article)
+                        failed_count += 1
+                        say("❌ {}: {}".format(
+                            article, str(error)[:200],
+                        ))
+                    finally:
+                        with _SHAFA_BATCH_SESSION_GUARD:
+                            session["pending"].discard(article)
+                    idle_since = time.time()
+
+                work_queue.task_done()
+                remaining = _package_ready_listings(
+                    SimpleNamespace(user_data={
+                        "batch_job_ids": session["job_ids"],
+                    }),
+                    db_path=db.DB_PATH,
+                )
+                keyboard = InlineKeyboardMarkup([[
+                    InlineKeyboardButton("Ще 5", callback_data="bt:more"),
+                ]]) if remaining else None
+                update_message(
+                    "✅ Заповнено: {} з {}.\nПомилок: {}.\nЩе готові: {}".format(
+                        filled_count, len(records), failed_count, len(remaining),
+                    ),
+                    keyboard,
+                )
+    except Exception as error:
+        logging.exception("Shafa batch browser session failed")
+        say("Не вдалося продовжити заповнення Shafa: {}".format(str(error)[:200]))
+    finally:
+        try:
+            shafa._lock.release()
+        except RuntimeError:
+            pass
+        global _SHAFA_BATCH_SESSION
+        with _SHAFA_BATCH_SESSION_GUARD:
+            if _SHAFA_BATCH_SESSION is session:
+                _SHAFA_BATCH_SESSION = None
+
+
+def _start_shafa_batch(records, context, chat_id, message_id, job_ids, shafa, loop):
+    global _SHAFA_BATCH_SESSION
+    with _SHAFA_BATCH_SESSION_GUARD:
+        if _SHAFA_BATCH_SESSION and _SHAFA_BATCH_SESSION["thread"].is_alive():
+            session = _SHAFA_BATCH_SESSION
+            queued = []
+            for record in records:
+                article = record["article"]
+                if article in session["pending"]:
+                    continue
+                session["pending"].add(article)
+                queued.append(record)
+            if queued:
+                session["queue"].put(queued)
+            session["job_ids"] = list(dict.fromkeys(session["job_ids"] + list(job_ids)))
+            session["message_id"] = message_id
+            return True
+
+        if not shafa._lock.acquire(blocking=False):
+            return False
+        work_queue = queue.Queue()
+        work_queue.put(records)
+        session = {
+            "shafa": shafa,
+            "context": context,
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "loop": loop,
+            "queue": work_queue,
+            "pending": {record["article"] for record in records},
+            "job_ids": list(job_ids),
+        }
+        thread = threading.Thread(target=_shafa_batch_worker, args=(session,), daemon=True)
+        session["thread"] = thread
+        _SHAFA_BATCH_SESSION = session
+        try:
+            thread.start()
+        except Exception:
+            _SHAFA_BATCH_SESSION = None
+            shafa._lock.release()
+            raise
+        return True
+
+
+async def _fill_ready_on_shafa(context, query, chat_id):
+    listings = _package_ready_listings(context, db_path=db.DB_PATH)
+    if not listings:
+        await query.edit_message_text("Немає повністю готових оголошень.")
+        return
+
+    shafa = _shafa_module()
+    if not shafa.playwright_ok():
+        await query.edit_message_text(
+            "Не встановлено Playwright. Встанови його, щоб відкрити Shafa.",
+        )
+        return
+    records = listings[:5]
+    job_ids = context.user_data.get("batch_job_ids", [])
+    session = _SHAFA_BATCH_SESSION
+    if session and session["thread"].is_alive():
+        records = [
+            item for item in listings if item["article"] not in session["pending"]
+        ][:5]
+        if not records:
+            await query.edit_message_text("Оголошення вже готуються у вкладках Shafa.")
+            return
+
+    loop = asyncio.get_running_loop()
+    started = _start_shafa_batch(
+        records, context, chat_id, query.message.message_id, job_ids, shafa, loop,
+    )
+    if not started:
+        await query.edit_message_text("Вікно Shafa вже відкрите. Закрий його й спробуй ще раз.")
+        return
+    await query.edit_message_text(
+        "Відкриваю вкладки Shafa для {} оголошень. Публікуй вручну.".format(len(records)),
+        reply_markup=None,
+    )
 
 
 async def _next_on_shafa(context, query, chat_id):
@@ -588,9 +1061,15 @@ async def _next_on_shafa(context, query, chat_id):
             listing["title"] = record["title"]
         ad = {"product": product, "listing": listing, "photos": photos, "price": record["price"]}
         data = runtime.shafa_data(ad)
+        data["price"] = record["price"]
         if not photos:
             await B.say(
                 context, chat_id, "⚠️ Немає фото, додай у вікні вручну.",
+                kind="flash", seconds=20,
+            )
+        if record["price"] is None:
+            await B.say(
+                context, chat_id, "⚠ ціни немає",
                 kind="flash", seconds=20,
             )
 
