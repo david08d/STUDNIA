@@ -30,6 +30,12 @@ class BatchTest(unittest.TestCase):
             saved_photos=mock.Mock(return_value=["ads/A-1/01.jpg"]),
             ai_cache_last_box=mock.Mock(return_value="with"),
             make_listing=mock.Mock(),
+            shafa_data=mock.Mock(),
+            get_market=mock.Mock(return_value={
+                "median": 3000, "min": 2500, "max": 3500, "count": 5,
+            }),
+            price_options=mock.Mock(return_value=[("−5%", 2850)]),
+            write_sell_price=mock.Mock(return_value=2),
         )
         bot_module = SimpleNamespace(norm_article=lambda value: str(value).replace("-", "").lower())
         return ads, bot_module, product
@@ -112,6 +118,104 @@ class BatchTest(unittest.TestCase):
             batch.on_button = old
         self.assertEqual(seen, [["bt", "q", "20"]])
 
+    def test_next_on_shafa_uses_oldest_ready_and_marks_filled(self):
+        db.upsert_listing("OLD-1", "shafa", "ready", "Old title", 2500, self.db_path)
+        db.upsert_listing("NEW-2", "shafa", "ready", "New title", 3000, self.db_path)
+        with db._connect(self.db_path) as connection:
+            connection.execute(
+                "UPDATE listings SET updated_at = ? WHERE article = ?",
+                ("2026-01-01T00:00:00+00:00", "OLD-1"),
+            )
+            connection.execute(
+                "UPDATE listings SET updated_at = ? WHERE article = ?",
+                ("2026-02-01T00:00:00+00:00", "NEW-2"),
+            )
+        runtime, bot_module, product = self.runtime("OLD-1")
+        listing = {
+            "title": "Generated title",
+            "description": "Description",
+            "ai": {"sizes": {}, "brand": "Nike"},
+        }
+        runtime.make_listing.return_value = listing
+        runtime.shafa_data.return_value = {"title": "Old title", "price": 2500}
+        runtime.saved_photos.return_value = []
+        shafa = SimpleNamespace(
+            playwright_ok=mock.Mock(return_value=True),
+            start=mock.Mock(return_value=object()),
+            report_text=mock.Mock(return_value="Form filled"),
+        )
+        messages = SimpleNamespace(
+            say=mock.AsyncMock(),
+            safe_answer=mock.AsyncMock(),
+        )
+        query = SimpleNamespace(
+            message=SimpleNamespace(chat_id=1, message_id=5),
+            edit_message_text=mock.AsyncMock(),
+        )
+        context = SimpleNamespace(user_data={})
+        update = SimpleNamespace(callback_query=query)
+
+        with mock.patch.object(db, "DB_PATH", self.db_path), \
+                mock.patch("batch._runtime", return_value=(runtime, bot_module)), \
+                mock.patch("batch._shafa_module", return_value=shafa), \
+                mock.patch("batch.B", messages):
+            asyncio.run(batch.on_button(update, context, ["bt", "next"]))
+
+        self.assertEqual(db.oldest_listing(db_path=self.db_path)["article"], "NEW-2")
+        self.assertEqual(
+            db.listings_by_articles(["OLD-1"], db_path=self.db_path)[0]["status"],
+            "filled",
+        )
+        runtime.make_listing.assert_called_once_with(
+            product, None, [], reuse_saved=True,
+        )
+        self.assertEqual(runtime.shafa_data.call_args.args[0]["price"], 2500)
+        self.assertEqual(runtime.shafa_data.call_args.args[0]["photos"], [])
+        self.assertTrue(any(
+            "Немає фото" in call.args[2] for call in messages.say.await_args_list
+        ))
+        shafa.start.assert_called_once_with(
+            {"title": "Old title", "price": 2500},
+            mock.ANY,
+            mock.ANY,
+        )
+        markup = query.edit_message_text.await_args.kwargs["reply_markup"]
+        labels = [button.text for row in markup.inline_keyboard for button in row]
+        self.assertEqual(labels, ["➡️ Далі на Shafa", "✅ Опубліковано"])
+
+    def test_next_on_shafa_with_no_ready_rows_shows_done_message(self):
+        query = SimpleNamespace(
+            message=SimpleNamespace(chat_id=1, message_id=5),
+            edit_message_text=mock.AsyncMock(),
+        )
+        with mock.patch.object(db, "DB_PATH", self.db_path):
+            asyncio.run(batch.on_button(
+                SimpleNamespace(callback_query=query),
+                SimpleNamespace(user_data={}),
+                ["bt", "next"],
+            ))
+        query.edit_message_text.assert_awaited_once_with(
+            "Усі оголошення з пакета вже оброблені",
+        )
+
+    def test_published_callback_marks_current_listing(self):
+        db.upsert_listing("A-1", "shafa", "filled", "Title", 2500, self.db_path)
+        query = SimpleNamespace(
+            message=SimpleNamespace(chat_id=1, message_id=5),
+            edit_message_text=mock.AsyncMock(),
+        )
+        with mock.patch.object(db, "DB_PATH", self.db_path), mock.patch("batch.B", SimpleNamespace(
+                safe_answer=mock.AsyncMock())):
+            asyncio.run(batch.on_button(
+                SimpleNamespace(callback_query=query),
+                SimpleNamespace(user_data={"shafa_current_article": "A-1"}),
+                ["bt", "published"],
+            ))
+        self.assertEqual(
+            db.listings_by_articles(["A-1"], db_path=self.db_path)[0]["status"],
+            "published",
+        )
+
     def test_supplier_enqueue_deduplicates_and_skips_out_of_stock(self):
         stock = [
             {"article": "A-1", "supplier": "Acme", "qty": 2},
@@ -141,17 +245,116 @@ class BatchTest(unittest.TestCase):
 
         self.assertEqual(result, {"ready": 1, "error": 0})
         generator.assert_called_once_with(
-            product, "with", ["ads/A-1/01.jpg"], reuse_saved=True,
+            product, None, ["ads/A-1/01.jpg"], reuse_saved=True,
         )
+        runtime.get_market.assert_called_once_with(product, False)
+        runtime.write_sell_price.assert_not_called()
         job = db.jobs_by_status("ready", db_path=self.db_path)[0]
         self.assertEqual(job["article"], "A-1")
         with db._connect(self.db_path) as connection:
             self.assertEqual(
                 connection.execute(
-                    "SELECT platform, status, title, price FROM listings"
+                    "SELECT platform, status, title, price, price_min, price_max, "
+                    "analogs_count, price_status, photos_count FROM listings"
                 ).fetchone(),
-                ("shafa", "ready", "Generated title", None),
+                ("shafa", "ready", "Generated title", 2850, 2500, 3500, 5, "suggested", 1),
             )
+
+    def test_too_few_market_analogs_leaves_price_empty_and_records_photo_count(self):
+        db.add_job("listing", "A-1", status="queued", db_path=self.db_path)
+        runtime, bot_module, _ = self.runtime()
+        runtime.get_market.return_value = {
+            "median": 3000, "min": 2800, "max": 3200, "count": 2,
+        }
+        runtime.saved_photos.return_value = []
+        generator = mock.Mock(return_value={"title": "Generated title"})
+
+        with mock.patch("batch._runtime", return_value=(runtime, bot_module)), \
+                mock.patch("batch.GEMINI_REQUEST_INTERVAL", 0):
+            asyncio.run(batch.process_jobs(
+                db_path=self.db_path,
+                listing_generator=generator,
+            ))
+
+        listing = db.listings_by_articles(["A-1"], db_path=self.db_path)[0]
+        self.assertIsNone(listing["price"])
+        self.assertEqual(listing["price_status"], "мало даних")
+        self.assertEqual(listing["analogs_count"], 2)
+        self.assertEqual((listing["price_min"], listing["price_max"]), (2800, 3200))
+        self.assertEqual(listing["photos_count"], 0)
+        runtime.price_options.assert_not_called()
+
+    def test_repeated_article_reuses_market_result_within_batch(self):
+        db.add_job("listing", "A-1", status="queued", db_path=self.db_path)
+        db.add_job("listing", "A-1", status="queued", db_path=self.db_path)
+        runtime, bot_module, _ = self.runtime()
+        generator = mock.Mock(return_value={"title": "Generated title"})
+
+        with mock.patch("batch._runtime", return_value=(runtime, bot_module)), \
+                mock.patch("batch.GEMINI_REQUEST_INTERVAL", 0):
+            result = asyncio.run(batch.process_jobs(
+                db_path=self.db_path,
+                listing_generator=generator,
+            ))
+
+        self.assertEqual(result, {"ready": 2, "error": 0})
+        runtime.get_market.assert_called_once()
+
+    def test_apply_callback_is_the_only_path_that_writes_sell_price(self):
+        job_id = db.add_job("listing", "A-1", status="ready", db_path=self.db_path)
+        db.upsert_listing(
+            "A-1", "shafa", "ready", "Title", 2850, self.db_path,
+            price_min=2500, price_max=3500, analogs_count=5,
+            price_status="suggested", photos_count=1,
+        )
+        runtime, _bot_module, _product = self.runtime()
+        query = SimpleNamespace(
+            message=SimpleNamespace(chat_id=1, message_id=5),
+            edit_message_text=mock.AsyncMock(),
+        )
+        with mock.patch.object(db, "DB_PATH", self.db_path), \
+                mock.patch("batch._runtime", return_value=(runtime, None)), \
+                mock.patch("batch.B", SimpleNamespace(safe_answer=mock.AsyncMock())):
+            asyncio.run(batch.on_button(
+                SimpleNamespace(callback_query=query),
+                SimpleNamespace(user_data={"batch_job_ids": [job_id]}),
+                ["bt", "apply"],
+            ))
+
+        runtime.write_sell_price.assert_called_once_with("A-1", 2850)
+        self.assertEqual(
+            db.listings_by_articles(["A-1"], db_path=self.db_path)[0]["price_status"],
+            "applied",
+        )
+
+    def test_ready_results_show_photo_count_price_and_apply_button(self):
+        job_id = db.add_job("listing", "A-1", status="ready", db_path=self.db_path)
+        db.upsert_listing(
+            "A-1", "shafa", "ready", "Title", 2850, self.db_path,
+            price_min=2500, price_max=3500, analogs_count=5,
+            price_status="suggested", photos_count=0,
+        )
+        query = SimpleNamespace(
+            message=SimpleNamespace(chat_id=1, message_id=5),
+            edit_message_text=mock.AsyncMock(),
+        )
+
+        with mock.patch.object(db, "DB_PATH", self.db_path), \
+                mock.patch("batch.B", SimpleNamespace(safe_answer=mock.AsyncMock())):
+            asyncio.run(batch.on_button(
+                SimpleNamespace(callback_query=query),
+                SimpleNamespace(user_data={"batch_job_ids": [job_id]}),
+                ["bt", "ready"],
+            ))
+
+        text = query.edit_message_text.await_args.args[0]
+        self.assertIn("A-1 · 📷 0 · 2850₴", text)
+        labels = [
+            button.text
+            for row in query.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
+            for button in row
+        ]
+        self.assertIn("✅ Застосувати ціни", labels)
 
     def test_rate_limit_retries_three_times_then_marks_job_error(self):
         db.add_job("listing", "A-1", status="queued", db_path=self.db_path)

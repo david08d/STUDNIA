@@ -35,6 +35,7 @@ def parse_articles(text):
 
 
 def enqueue_articles(articles, db_path=db.DB_PATH):
+    db.init_db(db_path)
     return [
         db.add_job("listing", article, status="queued", db_path=db_path)
         for article in parse_articles(articles)
@@ -102,7 +103,7 @@ async def _make_listing(article, runtime, bot_module, generator, request_lock, l
 
     product = runtime.build_product(group)
     photos = runtime.saved_photos(product["article"])
-    box = runtime.ai_cache_last_box(product["article"])
+    box = None
 
     def paced_call():
         with request_lock:
@@ -117,7 +118,8 @@ async def _make_listing(article, runtime, bot_module, generator, request_lock, l
     retries = 0
     while True:
         try:
-            return await asyncio.to_thread(paced_call)
+            listing = await asyncio.to_thread(paced_call)
+            return product, listing, photos
         except Exception as error:
             if getattr(error, "code", None) != 429 or retries >= MAX_429_RETRIES:
                 raise
@@ -125,8 +127,15 @@ async def _make_listing(article, runtime, bot_module, generator, request_lock, l
             await asyncio.sleep(RETRY_DELAY_SECONDS)
 
 
+def _market_module():
+    import market
+
+    return market
+
+
 async def process_jobs(db_path=db.DB_PATH, max_concurrent=MAX_CONCURRENT_JOBS,
                        listing_generator=None, job_ids=None, progress_callback=None):
+    db.init_db(db_path)
     wanted_ids = set(job_ids) if job_ids is not None else None
     jobs = [
         job for job in db.jobs_by_status("queued", db_path=db_path)
@@ -137,8 +146,11 @@ async def process_jobs(db_path=db.DB_PATH, max_concurrent=MAX_CONCURRENT_JOBS,
 
     runtime, bot_module = _runtime()
     generator = listing_generator or runtime.make_listing
+    min_analogs = _market_module().MIN_PRICES
     request_lock = threading.Lock()
     last_request = [None]
+    market_cache = {}
+    market_locks = {}
     progress_lock = asyncio.Lock()
     queue = asyncio.Queue()
     results = {"ready": 0, "error": 0}
@@ -156,6 +168,23 @@ async def process_jobs(db_path=db.DB_PATH, max_concurrent=MAX_CONCURRENT_JOBS,
             except Exception:
                 logging.exception("Batch progress update failed")
 
+    async def get_market(product):
+        key = bot_module.norm_article(product["article"])
+        lock = market_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            if key not in market_cache:
+                try:
+                    market_cache[key] = (
+                        await asyncio.to_thread(runtime.get_market, product, False),
+                        None,
+                    )
+                except Exception as error:
+                    logging.warning(
+                        "Batch price search failed for %s: %s", product["article"], error,
+                    )
+                    market_cache[key] = (None, error)
+            return market_cache[key]
+
     for job in jobs:
         queue.put_nowait(job)
     worker_count = max(1, min(int(max_concurrent), MAX_CONCURRENT_JOBS, len(jobs)))
@@ -170,13 +199,29 @@ async def process_jobs(db_path=db.DB_PATH, max_concurrent=MAX_CONCURRENT_JOBS,
                     return
                 db.set_job_status(job["id"], "running", db_path=db_path)
                 try:
-                    listing = await _make_listing(
+                    product, listing, photos = await _make_listing(
                         job["article"], runtime, bot_module, generator,
                         request_lock, last_request,
                     )
+                    market_data, market_error = await get_market(product)
+                    price = None
+                    price_min = market_data.get("min") if market_data else None
+                    price_max = market_data.get("max") if market_data else None
+                    analogs_count = int((market_data or {}).get("count") or 0)
+                    price_status = "мало даних"
+                    if market_error:
+                        price_status = "помилка"
+                    elif market_data and analogs_count >= min_analogs and market_data.get("median"):
+                        options = runtime.price_options(product, market_data)
+                        if options:
+                            price = options[0][1]
+                            price_status = "suggested"
                     db.upsert_listing(
                         job["article"], "shafa", "ready",
-                        listing["title"], listing.get("price"), db_path=db_path,
+                        listing["title"], price, db_path=db_path,
+                        price_min=price_min, price_max=price_max,
+                        analogs_count=analogs_count, price_status=price_status,
+                        photos_count=len(photos),
                     )
                     db.set_job_status(job["id"], "ready", db_path=db_path)
                     results["ready"] += 1
@@ -213,6 +258,42 @@ def _supplier_keyboard(suppliers):
 
 def _progress_text(completed, total, errors):
     return "готово {} з {}, помилок {}".format(completed, total, errors)
+
+
+def _ready_listing_line(item):
+    line = "{} · 📷 {}".format(item["article"], item["photos_count"])
+    if item["price"] is not None:
+        line += " · {}₴".format(_format_price(item["price"]))
+        if item["price_min"] is not None and item["price_max"] is not None:
+            line += " · ринок {}–{}₴ ({} аналогів)".format(
+                _format_price(item["price_min"]), _format_price(item["price_max"]),
+                item["analogs_count"],
+            )
+    elif item["price_status"] == "мало даних":
+        line += " · мало даних ({} аналогів)".format(item["analogs_count"])
+    return "{}: {}".format(line, item["title"] or "—")
+
+
+def _format_price(value):
+    if isinstance(value, (int, float)) and float(value).is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _result_keyboard(listings):
+    rows = []
+    if any(item["price"] is not None and item["price_status"] == "suggested" for item in listings):
+        rows.append([InlineKeyboardButton("✅ Застосувати ціни", callback_data="bt:apply")])
+    if any(item["status"] == "ready" for item in listings):
+        rows.append([InlineKeyboardButton("➡️ Далі на Shafa", callback_data="bt:next")])
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
+def _shafa_actions():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("➡️ Далі на Shafa", callback_data="bt:next"),
+        InlineKeyboardButton("✅ Опубліковано", callback_data="bt:published"),
+    ]])
 
 
 def _jobs_for_ids(job_ids, db_path=db.DB_PATH):
@@ -274,12 +355,17 @@ async def _run_batch(context, chat_id, job_ids, message_id):
     completed = sum(job["status"] in ("ready", "error") for job in active_jobs)
     errors = sum(job["status"] == "error" for job in active_jobs)
     all_jobs = _jobs_for_ids(context.user_data.get("batch_job_ids", []))
-    ready = any(job["status"] == "ready" for job in all_jobs)
+    ready_articles = [job["article"] for job in all_jobs if job["status"] == "ready"]
+    listings = db.listings_by_articles(ready_articles)
+    ready = bool(ready_articles)
     rows = []
     if errors:
         rows.append([InlineKeyboardButton("🔁 Повторити помилки", callback_data="bt:retry")])
     if ready:
         rows.append([InlineKeyboardButton("Показати готові", callback_data="bt:ready")])
+        if any(item["price"] is not None and item["price_status"] == "suggested" for item in listings):
+            rows.append([InlineKeyboardButton("✅ Застосувати ціни", callback_data="bt:apply")])
+        rows.append([InlineKeyboardButton("➡️ Далі на Shafa", callback_data="bt:next")])
     keyboard = InlineKeyboardMarkup(rows) if rows else None
     try:
         await _edit_progress(
@@ -375,7 +461,7 @@ async def on_button(update, context, parts):
     if operation == "retry":
         active_ids = context.user_data.get("batch_active_job_ids", [])
         failed = [
-            job["article"] for job in _jobs_for_ids(active_ids)
+            job["article"] for job in _jobs_for_ids(active_ids, db_path=db.DB_PATH)
             if job["status"] == "error"
         ]
         if not failed:
@@ -386,9 +472,165 @@ async def on_button(update, context, parts):
         return
 
     if operation == "ready":
-        all_jobs = _jobs_for_ids(context.user_data.get("batch_job_ids", []))
+        all_jobs = _jobs_for_ids(
+            context.user_data.get("batch_job_ids", []), db_path=db.DB_PATH,
+        )
         articles = [job["article"] for job in all_jobs if job["status"] == "ready"]
-        listings = db.listings_by_articles(articles)
+        listings = db.listings_by_articles(articles, db_path=db.DB_PATH)
         lines = ["Готові оголошення:"]
-        lines.extend("{}: {}".format(item["article"], item["title"] or "—") for item in listings)
-        await query.edit_message_text("\n".join(lines)[:4000])
+        lines.extend(_ready_listing_line(item) for item in listings)
+        await query.edit_message_text(
+            "\n".join(lines)[:4000],
+            reply_markup=_result_keyboard(listings),
+        )
+        return
+
+    if operation == "apply":
+        all_jobs = _jobs_for_ids(
+            context.user_data.get("batch_job_ids", []), db_path=db.DB_PATH,
+        )
+        articles = [job["article"] for job in all_jobs if job["status"] == "ready"]
+        listings = db.listings_by_articles(articles, db_path=db.DB_PATH)
+        pending = [
+            item for item in listings
+            if item["price"] is not None and item["price_status"] == "suggested"
+        ]
+        if not pending:
+            await query.edit_message_text("Немає запропонованих цін для запису.")
+            return
+        runtime, _ = _runtime()
+        applied, failures = [], []
+        for item in pending:
+            try:
+                await asyncio.to_thread(
+                    runtime.write_sell_price, item["article"], item["price"],
+                )
+                db.set_listing_price_status(
+                    item["article"], item["platform"], "applied", db_path=db.DB_PATH,
+                )
+                applied.append(item["article"])
+            except Exception as error:
+                logging.exception("Could not apply price for %s", item["article"])
+                failures.append("{}: {}".format(item["article"], str(error)[:160]))
+        message = "✅ Застосовано цін: {}".format(len(applied))
+        if failures:
+            message += "\nНе вдалося:\n" + "\n".join(failures)
+        remaining = db.listings_by_articles(articles, db_path=db.DB_PATH)
+        await query.edit_message_text(
+            message,
+            reply_markup=_result_keyboard(remaining),
+        )
+        return
+
+    if operation == "next":
+        await _next_on_shafa(context, query, chat_id)
+        return
+
+    if operation == "published":
+        article = context.user_data.get("shafa_current_article")
+        if not article:
+            await query.edit_message_text("Немає оголошення, яке можна позначити опублікованим.")
+            return
+        updated = db.set_listing_status(
+            article, "shafa", "published", expected_status="filled", db_path=db.DB_PATH,
+        )
+        if not updated:
+            await query.edit_message_text("Це оголошення вже оброблено або його більше немає.")
+            return
+        await query.edit_message_text(
+            "✅ Позначено опублікованим: {}".format(article),
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("➡️ Далі на Shafa", callback_data="bt:next"),
+            ]]),
+        )
+
+
+def _shafa_module():
+    import shafa
+
+    return shafa
+
+
+async def _next_on_shafa(context, query, chat_id):
+    B = _bot()
+    db.init_db(db.DB_PATH)
+    record = db.oldest_listing(db_path=db.DB_PATH)
+    if record is None:
+        await query.edit_message_text("Усі оголошення з пакета вже оброблені")
+        return
+
+    try:
+        shafa = _shafa_module()
+        if not shafa.playwright_ok():
+            await query.edit_message_text(
+                "Не встановлено Playwright. Встанови його, щоб відкрити Shafa у браузері.",
+                reply_markup=_shafa_actions(),
+            )
+            return
+
+        runtime, bot_module = _runtime()
+        candidates, _ = await asyncio.to_thread(runtime.find_candidates, record["article"])
+        article_key = bot_module.norm_article(record["article"])
+        group = next(
+            (candidate for candidate in candidates
+             if bot_module.norm_article(candidate["article"]) == article_key),
+            None,
+        )
+        if group is None:
+            raise ValueError("Товар не знайдено на складі: {}".format(record["article"]))
+        product = runtime.build_product(group)
+        photos = runtime.saved_photos(product["article"])
+        box = None
+        listing = await asyncio.to_thread(
+            runtime.make_listing, product, box, photos, reuse_saved=True,
+        )
+        if record["title"]:
+            listing["title"] = record["title"]
+        ad = {"product": product, "listing": listing, "photos": photos, "price": record["price"]}
+        data = runtime.shafa_data(ad)
+        if not photos:
+            await B.say(
+                context, chat_id, "⚠️ Немає фото, додай у вікні вручну.",
+                kind="flash", seconds=20,
+            )
+
+        loop = asyncio.get_running_loop()
+
+        def send(text):
+            asyncio.run_coroutine_threadsafe(
+                B.say(context, chat_id, text, kind="flash", seconds=25, parse_mode="HTML"), loop,
+            )
+
+        def final(report):
+            asyncio.run_coroutine_threadsafe(
+                B.say(context, chat_id, shafa.report_text(report), kind="sticky", parse_mode="HTML"), loop,
+            )
+
+        await B.say(
+            context, chat_id,
+            "🌐 Відкриваю оголошення у видимому вікні Shafa. Перевір форму й опублікуй вручну.",
+            kind="flash", seconds=15,
+        )
+        if shafa.start(data, send, final) is None:
+            await query.edit_message_text(
+                "Вікно Shafa вже відкрите або не запустилося. Закрий його й спробуй ще раз.",
+                reply_markup=_shafa_actions(),
+            )
+            return
+        updated = db.set_listing_status(
+            record["article"], "shafa", "filled",
+            expected_status="ready", db_path=db.DB_PATH,
+        )
+        if not updated:
+            await query.edit_message_text(
+                "Вікно Shafa відкрилося, але оголошення вже було оброблене.",
+            )
+            return
+        context.user_data["shafa_current_article"] = record["article"]
+        await query.edit_message_text(
+            "Відкрито у Shafa: {}".format(record["article"]),
+            reply_markup=_shafa_actions(),
+        )
+    except Exception as error:
+        logging.exception("Could not open batch listing in Shafa")
+        await query.edit_message_text("Не вдалося відкрити Shafa: {}".format(str(error)[:250]))

@@ -38,6 +38,35 @@ class DatabaseTest(unittest.TestCase):
         self.assertTrue(failed[0]["updated_at"])
         self.assertEqual(db.jobs_by_status("pending", self.db_path), [])
 
+    def test_init_db_adds_new_listing_columns_to_existing_database(self):
+        old_db_path = Path(self.tmp.name) / "old.db"
+        with closing(sqlite3.connect(str(old_db_path))) as connection:
+            connection.execute(
+                """
+                CREATE TABLE listings (
+                    article TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    status TEXT,
+                    title TEXT,
+                    price REAL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (article, platform)
+                )
+                """
+            )
+            connection.execute(
+                "INSERT INTO listings VALUES (?, ?, ?, ?, ?, ?)",
+                ("A-1", "shafa", "ready", "Title", None, "2026-01-01"),
+            )
+            connection.commit()
+
+        db.init_db(old_db_path)
+        listing = db.oldest_listing(db_path=old_db_path)
+
+        self.assertEqual(listing["article"], "A-1")
+        self.assertEqual(listing["price_status"], "pending")
+        self.assertEqual(listing["photos_count"], 0)
+
     def test_backup_copies_database_into_backup_directory(self):
         db.upsert_listing("A-1", "market", "active", "Title", 100, self.db_path)
         backup_dir = Path(self.tmp.name) / "backups"

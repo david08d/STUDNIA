@@ -37,6 +37,11 @@ def init_db(db_path=DB_PATH):
                 status TEXT,
                 title TEXT,
                 price REAL,
+                price_min REAL,
+                price_max REAL,
+                analogs_count INTEGER NOT NULL DEFAULT 0,
+                price_status TEXT NOT NULL DEFAULT 'pending',
+                photos_count INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (article, platform)
             );
@@ -51,22 +56,49 @@ def init_db(db_path=DB_PATH):
             );
             """
         )
+        columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(listings)").fetchall()
+        }
+        for name, definition in (
+            ("price_min", "REAL"),
+            ("price_max", "REAL"),
+            ("analogs_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("price_status", "TEXT NOT NULL DEFAULT 'pending'"),
+            ("photos_count", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in columns:
+                connection.execute(
+                    "ALTER TABLE listings ADD COLUMN {} {}".format(name, definition)
+                )
 
 
-def upsert_listing(article, platform, status, title, price, db_path=DB_PATH):
+def upsert_listing(article, platform, status, title, price, db_path=DB_PATH,
+                   price_min=None, price_max=None, analogs_count=0,
+                   price_status="pending", photos_count=0):
     updated_at = _now()
     with _connect(db_path) as connection:
         connection.execute(
             """
-            INSERT INTO listings (article, platform, status, title, price, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO listings (
+                article, platform, status, title, price, price_min, price_max,
+                analogs_count, price_status, photos_count, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(article, platform) DO UPDATE SET
                 status = excluded.status,
                 title = excluded.title,
                 price = excluded.price,
+                price_min = excluded.price_min,
+                price_max = excluded.price_max,
+                analogs_count = excluded.analogs_count,
+                price_status = excluded.price_status,
+                photos_count = excluded.photos_count,
                 updated_at = excluded.updated_at
             """,
-            (article, platform, status, title, price, updated_at),
+            (
+                article, platform, status, title, price, price_min, price_max,
+                analogs_count, price_status, photos_count, updated_at,
+            ),
         )
 
 
@@ -111,11 +143,43 @@ def listings_by_articles(articles, platform="shafa", db_path=DB_PATH):
     with _connect(db_path) as connection:
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
-            "SELECT article, platform, status, title, price, updated_at "
+            "SELECT * "
             "FROM listings WHERE platform = ? AND article IN ({}) ORDER BY rowid".format(placeholders),
             [platform] + articles,
         ).fetchall()
         return [dict(row) for row in rows]
+
+
+def oldest_listing(status="ready", platform="shafa", db_path=DB_PATH):
+    with _connect(db_path) as connection:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute(
+            "SELECT * "
+            "FROM listings WHERE platform = ? AND status = ? "
+            "ORDER BY updated_at, rowid LIMIT 1",
+            (platform, status),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def set_listing_status(article, platform, status, expected_status=None, db_path=DB_PATH):
+    query = "UPDATE listings SET status = ?, updated_at = ? WHERE article = ? AND platform = ?"
+    values = [status, _now(), article, platform]
+    if expected_status is not None:
+        query += " AND status = ?"
+        values.append(expected_status)
+    with _connect(db_path) as connection:
+        cursor = connection.execute(query, values)
+        return cursor.rowcount > 0
+
+
+def set_listing_price_status(article, platform, status, db_path=DB_PATH):
+    with _connect(db_path) as connection:
+        cursor = connection.execute(
+            "UPDATE listings SET price_status = ? WHERE article = ? AND platform = ?",
+            (status, article, platform),
+        )
+        return cursor.rowcount > 0
 
 
 def backup_db(db_path=DB_PATH, backup_dir=None):
