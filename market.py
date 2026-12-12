@@ -1,8 +1,12 @@
 """Ціни на сайтах магазинів: OpenSERP (DuckDuckGo) шукає посилання, бот сам читає ціну зі сторінок.
 Ключі не потрібні. Потрібен запущений OpenSERP (адреса у config.py: OPENSERP_URL)."""
 import importlib.util
+import hashlib
+import html
 import json
+import os
 import re
+import struct
 import time
 from urllib.parse import quote, unquote, urljoin, urlparse
 from concurrent.futures import ThreadPoolExecutor
@@ -24,10 +28,172 @@ PRIORITY_SITES = ["tcross.shop", "yesoriginal.com.ua", "idealsport.com.ua", "foo
                   "deltasport.ua", "ultrasport.in.ua"]
 MIN_PRICES = 3      # скільки цін досить; якщо у твоїх магазинах менше, добираємо з інших сайтів
 SKIP_DOMAINS = ("ebay.", "aliexpress.", "amazon.", "pinterest.", "facebook.", "instagram.", "youtube.")
+MAX_WEB_PHOTOS = 8
+MAX_IMAGE_BYTES = 15_000_000
 
 
 class SearchError(Exception):
     pass
+
+
+def _json_image_urls(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key.lower() in ("image", "thumbnailurl"):
+                if isinstance(item, str):
+                    yield item
+                elif isinstance(item, dict):
+                    for field in ("url", "contentUrl"):
+                        if isinstance(item.get(field), str):
+                            yield item[field]
+                elif isinstance(item, (dict, list)):
+                    yield from _json_image_urls(item)
+            elif isinstance(item, (dict, list)):
+                yield from _json_image_urls(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _json_image_urls(item)
+    elif isinstance(value, str):
+        yield value
+
+
+def _product_image_urls(page_html, page_url):
+    urls = []
+
+    def add(raw):
+        raw = html.unescape(str(raw or "")).strip()
+        if not raw or raw.startswith(("data:", "javascript:")):
+            return
+        url = urljoin(page_url, raw)
+        if urlparse(url).scheme in ("http", "https") and url not in urls:
+            urls.append(url)
+
+    for tag in META.findall(page_html):
+        attrs = {
+            match.group(1).lower(): (
+                match.group(2) if match.group(2) is not None else match.group(3)
+            )
+            for match in ATTR.finditer(tag)
+        }
+        name = (attrs.get("property") or attrs.get("name") or attrs.get("itemprop") or "").lower()
+        if name in ("og:image", "og:image:secure_url", "twitter:image", "image"):
+            add(attrs.get("content"))
+
+    for raw in LD.findall(page_html):
+        try:
+            value = json.loads(raw.strip())
+        except ValueError:
+            continue
+        for image_url in _json_image_urls(value):
+            add(image_url)
+
+    for tag in re.findall(r"<img\b[^>]*>", page_html, re.I):
+        attrs = {
+            match.group(1).lower(): (
+                match.group(2) if match.group(2) is not None else match.group(3)
+            )
+            for match in ATTR.finditer(tag)
+        }
+        srcsets = []
+        for key in ("srcset", "data-srcset"):
+            for entry in (attrs.get(key) or "").split(","):
+                parts = entry.strip().split()
+                if parts:
+                    descriptor = re.sub(r"\D", "", parts[1]) if len(parts) > 1 else ""
+                    width = int(descriptor) if descriptor else 0
+                    srcsets.append((width, parts[0]))
+        for _, src in sorted(srcsets, reverse=True):
+            add(src)
+        for key in ("data-src", "data-original", "data-lazy-src", "src"):
+            add(attrs.get(key))
+    return urls
+
+
+def _jpeg_dimensions(data):
+    if not data.startswith(b"\xff\xd8"):
+        return None
+    sof_markers = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+    offset = 2
+    while offset + 4 <= len(data):
+        if data[offset] != 0xFF:
+            offset += 1
+            continue
+        while offset < len(data) and data[offset] == 0xFF:
+            offset += 1
+        if offset >= len(data):
+            break
+        marker = data[offset]
+        offset += 1
+        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if offset + 2 > len(data):
+            break
+        length = struct.unpack(">H", data[offset:offset + 2])[0]
+        if length < 2 or offset + length > len(data):
+            break
+        if marker in sof_markers and length >= 7:
+            height, width = struct.unpack(">HH", data[offset + 3:offset + 7])
+            return width, height
+        offset += length
+    return None
+
+
+def download_product_photos(links, folder, max_photos=MAX_WEB_PHOTOS):
+    """Зберігає унікальні JPEG із карток товару в папку оголошень."""
+    if not links or max_photos <= 0:
+        return []
+    max_photos = min(int(max_photos), MAX_WEB_PHOTOS)
+    try:
+        if any(re.fullmatch(r"\d+\.(?:jpg|jpeg|png|webp)", name, re.I)
+               for name in os.listdir(folder)):
+            return []
+    except OSError:
+        pass
+
+    os.makedirs(folder, exist_ok=True)
+    saved, hashes = [], set()
+    candidates_seen = set()
+    for link in links:
+        page_url = link[1] if isinstance(link, (tuple, list)) and len(link) > 1 else link
+        if not isinstance(page_url, str) or not page_url.startswith(("http://", "https://")):
+            continue
+        try:
+            response = requests.get(page_url, headers=HEADERS, timeout=20)
+            if response.status_code != 200:
+                continue
+            page_html = response.text
+        except requests.RequestException:
+            continue
+
+        for image_url in _product_image_urls(page_html, page_url):
+            if image_url in candidates_seen:
+                continue
+            candidates_seen.add(image_url)
+            if len(candidates_seen) > 60:
+                return saved
+            try:
+                image_response = requests.get(image_url, headers=HEADERS, timeout=20)
+                if image_response.status_code != 200:
+                    continue
+                data = image_response.content
+            except requests.RequestException:
+                continue
+            if len(data) > MAX_IMAGE_BYTES:
+                continue
+            dimensions = _jpeg_dimensions(data)
+            if not dimensions or min(dimensions) < 400:
+                continue
+            digest = hashlib.sha256(data).hexdigest()
+            if digest in hashes:
+                continue
+            hashes.add(digest)
+            path = os.path.join(folder, "{:02d}.jpg".format(len(saved) + 1))
+            with open(path, "wb") as image_file:
+                image_file.write(data)
+            saved.append(path)
+            if len(saved) >= max_photos:
+                return saved
+    return saved
 
 
 def to_num(v):
