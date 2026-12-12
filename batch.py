@@ -8,6 +8,7 @@ import random
 import re
 import threading
 import time
+from types import SimpleNamespace
 
 import db
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
